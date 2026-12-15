@@ -266,7 +266,8 @@
         <span class="status-dot"><span class="dot" id="connDot"></span><span id="connText">যোগ হচ্ছে…</span></span>
       </div>
       <div class="people" id="peopleList"></div>
-      <div class="empty hidden" id="aloneMsg">এখনো পরিবারের কেউ অনলাইনে নেই।<br>তাদের এই লিংক খুলে একই PIN দিতে বলুন — তাহলেই এখানে নাম দেখা যাবে।</div>
+      <div class="empty hidden" id="aloneMsg">পরিবারের কাউকে খোঁজা হচ্ছে…<br>তারা এই লিংক খুলে একই PIN দিয়ে ঘরে ঢুকলেই এখানে নাম দেখা যাবে।</div>
+      <p class="hint" id="roomCheck" style="text-align:center;margin:10px 0 0"></p>
 
       <div class="callbtns" id="callBtns">
         <button class="bigbtn btn-green" id="voiceBtn">
@@ -402,7 +403,8 @@ var ICE_SERVERS = [
   { urls: "turns:openrelay.metered.ca:443?transport=tcp",
     username: "openrelayproject", credential: "openrelayproject" }
 ];
-var MAX_PEOPLE = 4;
+var MAX_PEOPLE = 6; // seats scanned for family; stale seats from closed
+                    // pages can linger a while, so keep spare seats
 var COLORS = ["#008069", "#027eb5", "#7c5cbf", "#c65d21"];
 
 /* ---------------- state ---------------- */
@@ -415,6 +417,8 @@ var pendingCalls = {}; // slot -> PeerJS media call awaiting accept
 var incomingFrom = null, incomingMode = "voice";
 var callStartedAt = 0, timerInt = null, scanInt = null, statsInt = null, watchdogInt = null;
 var lastAttempt = {};  // slot -> timestamp of last data-connect attempt
+var probeAt = {};      // slot -> when we probed that seat, awaiting broker
+var roomEnteredAt = 0;
 var videoLevel = 0, goodStreak = 0; // adaptive video: 0=360p 1=270p 2=180p
 var wakeLock = null, ringCtx = null, ringInt = null, joining = false;
 
@@ -451,6 +455,31 @@ function fallbackHash(s){
   return "bp-" + out.slice(0, 28);
 }
 function slotId(slot){ return roomBase + "-" + slot; }
+function roomCode(){ return roomBase.slice(-6).toUpperCase(); }
+
+/* The room depends ONLY on family code + PIN, so both must mean the same
+   thing on every phone: Bengali/Arabic/fullwidth digits a keyboard may
+   produce (১২৩৪, ١٢٣٤) become 1234, stray spaces are dropped, and the
+   code is lowercased with zero-width characters removed. Name and
+   device never affect which room someone lands in. */
+function normalizePin(raw){
+  var out = "";
+  String(raw || "").split("").forEach(function(ch){
+    var c = ch.charCodeAt(0), d = -1;
+    if (c >= 48 && c <= 57) d = c - 48;              // 0-9
+    else if (c >= 0x09E6 && c <= 0x09EF) d = c - 0x09E6; // Bengali ০-৯
+    else if (c >= 0x0660 && c <= 0x0669) d = c - 0x0660; // Arabic-Indic
+    else if (c >= 0x06F0 && c <= 0x06F9) d = c - 0x06F0; // Extended Arabic
+    else if (c >= 0xFF10 && c <= 0xFF19) d = c - 0xFF10; // fullwidth
+    if (d >= 0) out += d;
+  });
+  return out;
+}
+function normalizeCode(raw){
+  return String(raw || "")
+    .replace(/[\u200B-\u200D\uFEFF]/g, "")
+    .trim().toLowerCase().replace(/[\s_]+/g, "-");
+}
 
 /* ---------------- join / leave ---------------- */
 /* PeerJS is vendored inline in this page (see <head>), so joining never
@@ -487,8 +516,9 @@ function joinFail(msg){
 $("joinBtn").addEventListener("click", function(){
   if (joining) return;
   var name = $("nameInput").value.trim();
-  var pin = $("pinInput").value.trim();
-  var code = $("codeInput").value.trim() || "shahadat-bari";
+  var pin = normalizePin($("pinInput").value);
+  $("pinInput").value = pin; // show the digits that will actually be used
+  var code = normalizeCode($("codeInput").value) || "shahadat-bari";
   $("joinErr").textContent = "";
   if (!name){ $("joinErr").textContent = "আগে আপনার নাম লিখুন।"; $("nameInput").focus(); return; }
   if (pin.length < 4){ $("joinErr").textContent = "PIN কমপক্ষে ৪ সংখ্যার হতে হবে। পরিবারের সবাইকে একই PIN দিন।"; $("pinInput").focus(); return; }
@@ -509,7 +539,7 @@ $("joinBtn").addEventListener("click", function(){
 function claimSlot(slot, attempt){
   attempt = attempt || 1;
   if (slot > MAX_PEOPLE){
-    joinFail("ঘরে এখন ৪ জন আছেন, আর জায়গা নেই। কেউ বের হলে আবার চেষ্টা করুন।");
+    joinFail("ঘরে এখন অনেকজন আছেন, আর জায়গা নেই। কেউ বের হলে আবার চেষ্টা করুন।");
     return;
   }
   var p;
@@ -574,7 +604,19 @@ function wirePeer(){
   peer.on("open", function(){ peerReady = true; renderConnStatus(); scanPeers(); });
   peer.on("error", function(err){
     if (!err) return;
-    if (err.type === "peer-unavailable") return; // probing an empty seat
+    if (err.type === "peer-unavailable"){
+      // Probing an empty seat: the broker says nobody holds that seat.
+      var m = /-(\d+)\s*$/.exec(err.message || "");
+      if (m){
+        var s = parseInt(m[1], 10);
+        delete probeAt[s];
+        var pr = peers[s];
+        if (pr && pr.found && !(pr.conn && pr.conn.open) && !pr.call){
+          pr.found = false; renderPeople();
+        }
+      }
+      return;
+    }
     if (err.type === "network" || err.type === "server-error" || err.type === "socket-error"){
       peerReady = false; renderConnStatus();
     }
@@ -586,6 +628,9 @@ function enterRoom(){
   $("roomScreen").classList.remove("hidden");
   $("roomSub").textContent = "আসসালামু আলাইকুম, " + myName;
   $("joinBtn").disabled = false; $("joinBtn").textContent = "ঘরে ঢুকুন";
+  roomEnteredAt = Date.now();
+  $("roomCheck").textContent = "ঘর নম্বর: " + roomCode() +
+    " — পরিবারের সবার ঘর নম্বর একই হতে হবে। একই না হলে PIN মিলিয়ে আবার ঢুকুন।";
   renderConnStatus(); renderPeople();
   scanPeers();
   clearInterval(scanInt);
@@ -596,7 +641,7 @@ function enterRoom(){
       try { peer.reconnect(); } catch(e){}
     }
     scanPeers(); heartbeat(); prunePeers();
-  }, 5000);
+  }, 3000);
   requestWakeLock();
   window.scrollTo(0, 0);
 }
@@ -617,30 +662,50 @@ function cleanupPeer(){
     try { if (pr.call) pr.call.close(); } catch(e){}
     try { if (pr.conn) pr.conn.close(); } catch(e){}
   });
-  peers = {}; pendingCalls = {}; lastAttempt = {};
+  peers = {}; pendingCalls = {}; lastAttempt = {}; probeAt = {};
   if (peer){ try { peer.destroy(); } catch(e){} peer = null; }
   peerReady = false; mySlot = 0;
 }
 window.addEventListener("beforeunload", function(){
   if (peer){ try { peer.destroy(); } catch(e){} }
 });
+/* Coming back to the page (or the network returning) is when phones
+   most often discover they dropped off — rejoin and rescan at once
+   instead of waiting for the next interval tick. */
+function rescanNow(){
+  if (!peer || !mySlot) return;
+  if (peer.disconnected && !peer.destroyed){
+    try { peer.reconnect(); } catch(e){}
+  }
+  scanPeers();
+}
+document.addEventListener("visibilitychange", function(){
+  if (!document.hidden) rescanNow();
+});
+window.addEventListener("online", rescanNow);
 
 /* ---------------- presence (data connections) ---------------- */
 function peerRec(slot){
   if (!peers[slot]) peers[slot] = { slot: slot, name: "", conn: null, call: null,
     stream: null, inCall: false, mode: "voice", muted: false, camOff: false,
-    lastSeen: 0, tile: null, videoEl: null, reconnectAt: 0 };
+    lastSeen: 0, found: false, foundAt: 0,
+    tile: null, videoEl: null, reconnectAt: 0 };
   return peers[slot];
 }
 function scanPeers(){
   if (!peer || !peerReady) return;
+  var now = Date.now();
   for (var s = 1; s <= MAX_PEOPLE; s++){
     if (s === mySlot) continue;
     var pr = peers[s];
     if (pr && pr.conn && pr.conn.open) continue;
-    var now = Date.now();
-    if (lastAttempt[s] && now - lastAttempt[s] < 9000) continue;
-    lastAttempt[s] = now;
+    /* The lower seat normally dials the higher seat, so both phones
+       don't dial each other at once. If that link still isn't up after
+       10s in the room (or we already know they're there), the higher
+       seat dials too — registerConn keeps one agreed link either way. */
+    if (s < mySlot && !(pr && pr.found) && now - roomEnteredAt < 10000) continue;
+    if (lastAttempt[s] && now - lastAttempt[s] < 7000) continue;
+    lastAttempt[s] = now; probeAt[s] = now;
     try {
       var conn = peer.connect(slotId(s), {
         metadata: { name: myName, slot: mySlot }, reliable: true
@@ -650,21 +715,41 @@ function scanPeers(){
   }
 }
 function registerConn(conn){
-  var slot = conn.metadata && conn.metadata.slot;
-  if (!slot){
-    // Outgoing probe: derive slot from the id we dialed.
-    var m = /-(\d+)$/.exec(conn.peer || "");
-    slot = m ? parseInt(m[1], 10) : 0;
-  }
+  /* Whose seat this link belongs to always comes from the peer id at
+     the other end (…-<slot>). metadata.slot is the DIALER's seat: on
+     an outgoing probe that is our own seat, and treating it as the
+     other person's seat made us close our own connection instantly —
+     everyone entered the room but nobody ever saw anyone. */
+  var m = /-(\d+)$/.exec(conn.peer || "");
+  var slot = m ? parseInt(m[1], 10) : 0;
   if (!slot || slot === mySlot){ try { conn.close(); } catch(e){} return; }
+  var initiator = (conn.metadata && conn.metadata.slot) || slot;
+  conn._initiator = initiator;
   var pr = peerRec(slot);
-  if (conn.metadata && conn.metadata.name) pr.name = conn.metadata.name;
+  if (initiator === slot){
+    // They dialed us: their name travels in the metadata, and their
+    // dialing alone proves they are in the room even before the data
+    // channel finishes opening.
+    if (conn.metadata && conn.metadata.name) pr.name = conn.metadata.name;
+    pr.found = true; pr.foundAt = Date.now();
+    renderPeople();
+  }
 
   conn.on("open", function(){
+    delete probeAt[slot];
     if (pr.conn && pr.conn !== conn && pr.conn.open){
-      try { conn.close(); } catch(e){} return; // keep the first live link
+      /* Both phones dialed each other: both sides keep the link the
+         lower seat dialed and close the other, so the kept link is
+         never the one the other side just closed. */
+      var pref = Math.min(mySlot, slot);
+      if (initiator === pref && pr.conn._initiator !== pref){
+        try { pr.conn.close(); } catch(e){}
+      } else {
+        try { conn.close(); } catch(e){} return;
+      }
     }
     pr.conn = conn; pr.lastSeen = Date.now();
+    pr.found = true; pr.foundAt = Date.now();
     sendTo(pr, helloMsg());
     renderPeople();
   });
@@ -672,7 +757,8 @@ function registerConn(conn){
   conn.on("close", function(){
     if (pr.conn === conn){
       pr.conn = null;
-      if (!pr.call) { delete peers[slot]; }
+      delete lastAttempt[slot]; // rescan this seat right away
+      if (!pr.call && !pr.found) delete peers[slot];
       renderPeople();
     }
   });
@@ -693,9 +779,22 @@ function broadcast(msg){
 function heartbeat(){ broadcast(helloMsg()); }
 function prunePeers(){
   var now = Date.now(), changed = false;
+  /* A probe the broker never called "unavailable" means someone holds
+     that seat but the data channel is still fighting through NAT —
+     show them as connecting instead of pretending the room is empty. */
+  Object.keys(probeAt).forEach(function(s){
+    if (now - probeAt[s] > 6000){
+      delete probeAt[s];
+      var pr = peerRec(parseInt(s, 10));
+      if (!(pr.conn && pr.conn.open) && !pr.found){
+        pr.found = true; pr.foundAt = now; changed = true;
+      }
+    }
+  });
   Object.keys(peers).forEach(function(s){
     var pr = peers[s];
-    if (!pr.conn && !pr.call && now - pr.lastSeen > 20000){
+    if (!pr.conn && !pr.call &&
+        now - Math.max(pr.lastSeen, pr.foundAt || 0) > 25000){
       delete peers[s]; changed = true;
     }
   });
@@ -754,21 +853,30 @@ function renderConnStatus(){
 function renderPeople(){
   var list = $("peopleList");
   var online = onlinePeers();
+  var connecting = Object.keys(peers).map(function(s){ return peers[s]; })
+    .filter(function(pr){ return pr.found && !(pr.conn && pr.conn.open); })
+    .sort(function(a,b){ return a.slot - b.slot; });
   var html = "";
   html += personHtml(myName + " (আমি)", mySlot, inCall ? "কলে আছেন" : "অনলাইন", true, true);
   online.forEach(function(pr){
     html += personHtml(pr.name || "পরিবারের একজন", pr.slot,
       pr.inCall ? "কলে আছেন" : "অনলাইন", true, false);
   });
+  connecting.forEach(function(pr){
+    html += personHtml(pr.name || "পরিবারের একজন", pr.slot,
+      "সংযোগ হচ্ছে…", false, false);
+  });
   list.innerHTML = html;
-  $("aloneMsg").classList.toggle("hidden", online.length > 0);
+  $("aloneMsg").classList.toggle("hidden", online.length + connecting.length > 0);
   var someoneInCall = online.some(function(pr){ return pr.inCall; });
   if (someoneInCall && !inCall){
     $("callHint").textContent = "পরিবারের কল চলছে — ভয়েস বা ভিডিও বাটন চেপে যোগ দিন।";
   } else if (online.length){
     $("callHint").textContent = "বাটন চাপলেই অনলাইনে থাকা সবার কাছে কল যাবে।";
+  } else if (connecting.length){
+    $("callHint").textContent = "পরিবারের একজনকে পাওয়া গেছে, সংযোগ হচ্ছে… একটু অপেক্ষা করুন, পেজটা খোলা রাখুন।";
   } else {
-    $("callHint").textContent = "কেউ অনলাইনে এলে এখানে নাম দেখা যাবে, তখন কল করুন।";
+    $("callHint").textContent = "পরিবারের কাউকে খোঁজা হচ্ছে… কেউ অনলাইনে এলে এখানে নাম দেখা যাবে, তখন কল করুন।";
   }
 }
 function personHtml(name, slot, status, on, isSelf){
